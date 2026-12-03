@@ -18,6 +18,8 @@ import torch.multiprocessing as mp
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from avhbench.splits import load_avh_splits
+
 # ===================== config =====================
 GPU_IDS = [x.strip() for x in os.environ.get("GPU_IDS", "0").split(",") if x.strip()]
 NUM_GPUS = len(GPU_IDS)
@@ -47,7 +49,6 @@ LAYER_CANDIDATES = [
     [25, 26, 27, 28],
 ]
 FIXED_STRENGTH = 5
-SAMPLE_NUM = 2000
 USE_AUDIO_IN_VIDEO = True
 
 # ===================== worker (runs in each GPU process) =====================
@@ -132,7 +133,7 @@ def worker(gpu_idx, gpu_id, index_question_pairs, vector_names, layer_candidates
         steering_vector = SteeringVector.load(VECTOR_PATH[vector_name])
         for layers in layer_candidates:
             layers_key = f"L{layers[0]}-{layers[-1]}"
-            partial_path = f"{BASE_DIR}/layer_search_{vector_name}_{layers_key}_s{strength}_gpu{gpu_idx}.json"
+            partial_path = f"{BASE_DIR}/layer_search_dev_2000_2200_{vector_name}_{layers_key}_s{strength}_gpu{gpu_idx}.json"
             ckpt_path = partial_path.replace(".json", ".ckpt.json")
 
             # Resume: load existing partial results
@@ -192,9 +193,7 @@ def worker(gpu_idx, gpu_id, index_question_pairs, vector_names, layer_candidates
 
 # ===================== main (orchestration + evaluation) =====================
 def load_questions():
-    with open(AVHBENCH_QA_JSON, 'r', encoding='utf-8') as f:
-        qa = json.load(f)
-    qa = qa[:SAMPLE_NUM]
+    _, qa = load_avh_splits(AVHBENCH_QA_JSON)
     out = []
     for s in qa:
         vp = os.path.join(AVHBENCH_VIDEO_DIR, f"{s['video_id']}.mp4")
@@ -208,7 +207,7 @@ def merge_partial_results(vector_name, layers_key, strength, num_gpus, total_sam
     """Merge partial results from all GPUs into an ordered list."""
     merged = [None] * total_samples
     for gpu_idx in range(num_gpus):
-        partial_path = f"{BASE_DIR}/layer_search_{vector_name}_{layers_key}_s{strength}_gpu{gpu_idx}.json"
+        partial_path = f"{BASE_DIR}/layer_search_dev_2000_2200_{vector_name}_{layers_key}_s{strength}_gpu{gpu_idx}.json"
         if not os.path.exists(partial_path):
             print(f"  WARNING: missing {partial_path}")
             continue
@@ -220,16 +219,13 @@ def merge_partial_results(vector_name, layers_key, strength, num_gpus, total_sam
                 merged[idx] = val
     return merged
 
-def evaluate(pred_list):
-    """Evaluate predictions, return per-task and combined AVH+VAH metrics."""
-    with open(AVHBENCH_QA_JSON, 'r', encoding='utf-8') as f:
-        gt_all = json.load(f)
-    gt_zip = gt_all[:len(pred_list)]
+def evaluate(questions, pred_list):
+    """Evaluate against the same filtered validation rows used for inference."""
     TASK_LIST = ["Audio-driven Video Hallucination","Video-driven Audio Hallucination","AV Matching"]
     SKIP = {"AV Captioning"}
     from collections import defaultdict
     tm = defaultdict(lambda: {"tp":0,"fp":0,"tn":0,"fn":0,"total":0,"correct":0})
-    for g, p in zip(gt_zip, pred_list):
+    for g, p in zip(questions, pred_list):
         if p is None:
             continue
         task = g["task"]
@@ -270,7 +266,7 @@ def evaluate(pred_list):
 def config_is_complete(vector_name, layers_key, strength, num_gpus):
     """Check if all GPU partial results exist for this config."""
     for gpu_idx in range(num_gpus):
-        partial_path = f"{BASE_DIR}/layer_search_{vector_name}_{layers_key}_s{strength}_gpu{gpu_idx}.json"
+        partial_path = f"{BASE_DIR}/layer_search_dev_2000_2200_{vector_name}_{layers_key}_s{strength}_gpu{gpu_idx}.json"
         if not os.path.exists(partial_path):
             return False
     return True
@@ -351,7 +347,7 @@ if __name__ == "__main__":
             if n_done == 0:
                 print(f"  {layers_key}: no results, skipping")
                 continue
-            metrics = evaluate(merged)
+            metrics = evaluate(questions, merged)
             all_metrics[layers_key] = metrics
             tgt = TARGET_TASK[vector_name]
             print(f"  {layers_key}: n={n_done} target Acc={metrics[tgt]['acc']:.4f} "
@@ -386,7 +382,7 @@ if __name__ == "__main__":
         }
 
     # Save summary
-    summary_path = f"{BASE_DIR}/rh_qwen_avhbench_layer_search_summary_s{FIXED_STRENGTH}.json"
+    summary_path = f"{BASE_DIR}/rh_qwen_avhbench_layer_search_dev_2000_2200_summary_s{FIXED_STRENGTH}.json"
     with open(summary_path, 'w', encoding='utf-8') as f:
         json.dump(all_summary, f, indent=2, ensure_ascii=False)
     print(f"\nSummary saved to: {summary_path}")

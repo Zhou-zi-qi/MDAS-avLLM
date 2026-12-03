@@ -65,7 +65,8 @@ mm.get_model_layer_list = _gll
 sv.get_model_layer_list = _gll
 
 from transformers import Qwen2_5OmniForConditionalGeneration, Qwen2_5OmniProcessor
-from activation_steering import MalleableModel, SteeringVector
+from activation_steering import SteeringVector
+from steering_fusion import combine_directions, fused_steering
 
 torch.cuda.empty_cache(); gc.collect()
 print("loading model ...")
@@ -100,6 +101,10 @@ print("model loaded")
 # ---------- load both vectors ----------
 visual_vector = SteeringVector.load(VISUAL_VECTOR_PATH)
 audio_vector  = SteeringVector.load(AUDIO_VECTOR_PATH)
+combined_vector = combine_directions(
+    visual_vector, audio_vector, FIXED_LAYERS, FIXED_LAYERS,
+    VISUAL_STRENGTH, AUDIO_STRENGTH,
+)
 print(f"visual vector loaded: {VISUAL_VECTOR_PATH}")
 print(f"audio vector loaded: {AUDIO_VECTOR_PATH}")
 
@@ -127,7 +132,7 @@ def build_conv(q):
         "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech."}]},
         {"role":"user","content":uc}]
 
-out_json = f"{BASE_DIR}/rh_qwen_avhbench_fusion_L{FIXED_LAYERS[0]}_v{VISUAL_STRENGTH}_a{AUDIO_STRENGTH}.json"
+out_json = f"{BASE_DIR}/rh_qwen_avhbench_fusion_combined_L{FIXED_LAYERS[0]}_v{VISUAL_STRENGTH}_a{AUDIO_STRENGTH}.json"
 ckpt_json = out_json.replace(".json", ".ckpt.json")
 
 ckpt = None
@@ -143,13 +148,8 @@ if ckpt is None:
 for idx, q in enumerate(tqdm(questions, ncols=80)):
     if ckpt[idx] is not None: continue
     conv = build_conv(q)
-    with redirect_stdout(open(os.devnull,'w')), redirect_stderr(open(os.devnull,'w')):
-        mmdl = MalleableModel(model=model, tokenizer=tokenizer)
-        # Apply both vectors simultaneously
-        mmdl.steer(behavior_vector=visual_vector, behavior_layer_ids=FIXED_LAYERS,
-                   behavior_vector_strength=VISUAL_STRENGTH)
-        mmdl.steer(behavior_vector=audio_vector, behavior_layer_ids=FIXED_LAYERS,
-                   behavior_vector_strength=AUDIO_STRENGTH)
+    with redirect_stdout(open(os.devnull,'w')), redirect_stderr(open(os.devnull,'w')), \
+            fused_steering(model, tokenizer, combined_vector) as mmdl:
         audios, images, videos = process_mm_info(conv, use_audio_in_video=USE_AUDIO_IN_VIDEO)
         text = processor.apply_chat_template(conv, add_generation_prompt=True, tokenize=False)
         kw = {"text":text,"return_tensors":"pt","padding":True,"use_audio_in_video":USE_AUDIO_IN_VIDEO}
