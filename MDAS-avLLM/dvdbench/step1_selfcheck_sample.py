@@ -41,7 +41,8 @@ OUTPUT_JSON = OUTPUT_MAP[MODE]
 # 处理样本范围
 START_IDX = 0
 END_IDX = 988
-SAMPLE_COUNT = 10  # 每个视频采样次数
+SAMPLE_COUNT = 10  # K=10 次采样 (10 responses)
+# (Aligned with Camera-ready manuscript: K=10, T=1.0, p=0.95)
 PRINT_MAX = 5
 
 # 两套描述 Prompt，完全对应你的版本
