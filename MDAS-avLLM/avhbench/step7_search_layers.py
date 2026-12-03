@@ -7,6 +7,8 @@ from collections import defaultdict
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from avhbench.splits import load_avh_splits
+
 # ===================== 🔥 寻优核心配置（只改这里） =====================
 # 指定使用哪几张显卡，比如 [0,1,2,3] 就是4卡并行
 GPU_IDS = [0,1,2,3,5,6]
@@ -14,15 +16,13 @@ GPU_IDS = [0,1,2,3,5,6]
 LOCAL_MODEL_PATH = "/home/srt32/activation-steering/Qwen2.5-Omni-3B"
 AVHBENCH_VIDEO_DIR = "/home/srt32/activation-steering/avhbench_data/videos"
 AVHBENCH_QA_JSON = "/home/srt32/activation-steering/avhbench_data/QA.json"
-RESULT_DIR = "/home/srt32/activation-steering/layer_search_video_results"
+RESULT_DIR = "/home/srt32/activation-steering/layer_search_video_results_dev_2000_2200"
 os.makedirs(RESULT_DIR, exist_ok=True)
 
 # 待测试的向量
 HALLUCINATION_VECTOR = "hallucination_reduction_vector_dvd_audio.svec"
 # 固定强度
 FIXED_STRENGTH = 1.5
-# 测试样本数
-SAMPLE_NUM = 2000
 # 目标任务
 TARGET_TASK = "Video-driven Audio Hallucination"
 
@@ -141,11 +141,9 @@ def worker(gpu_id, layer_batch, result_dir, return_dict):
     steering_vector = SteeringVector.load(HALLUCINATION_VECTOR)
     print(f"[GPU {gpu_id}] 向量加载完成")
 
-    # ---------- 加载测试集 ----------
+    # ---------- 加载验证集 ----------
     def load_avhbench_questions():
-        with open(AVHBENCH_QA_JSON, 'r', encoding='utf-8') as f:
-            qa_data = json.load(f)
-        qa_data = qa_data[:SAMPLE_NUM]
+        _, qa_data = load_avh_splits(AVHBENCH_QA_JSON)
         multimodal_questions = []
         for sample in qa_data:
             video_id = sample["video_id"]
@@ -160,12 +158,10 @@ def worker(gpu_id, layer_batch, result_dir, return_dict):
         return multimodal_questions
 
     multimodal_questions = load_avhbench_questions()
-    print(f"[GPU {gpu_id}] 测试集加载完成：{len(multimodal_questions)} 条，待处理 {len(layer_batch)} 组")
+    print(f"[GPU {gpu_id}] 验证集加载完成：{len(multimodal_questions)} 条，待处理 {len(layer_batch)} 组")
 
     # ---------- 评估函数 ----------
-    def evaluate_result(gt_path, pred_path):
-        with open(gt_path, 'r', encoding='utf-8') as f:
-            gt_data = json.load(f)
+    def evaluate_result(gt_data, pred_path):
         with open(pred_path, 'r', encoding='utf-8') as f:
             pred_data = json.load(f)
 
@@ -294,7 +290,7 @@ def worker(gpu_id, layer_batch, result_dir, return_dict):
         output_file = os.path.join(result_dir, f"result_layers_{layer_str}.json")
         
         run_inference(layers, FIXED_STRENGTH, output_file)
-        metrics = evaluate_result(AVHBENCH_QA_JSON, output_file)
+        metrics = evaluate_result(multimodal_questions, output_file)
         
         target_metric = metrics[TARGET_TASK]
         record = {
@@ -320,6 +316,8 @@ def worker(gpu_id, layer_batch, result_dir, return_dict):
 
 # ===================== 主进程：任务拆分 + 汇总 =====================
 if __name__ == "__main__":
+    # Check the split before launching any GPU workers.
+    load_avh_splits(AVHBENCH_QA_JSON)
     mp.set_start_method("spawn", force=True)
 
     print(f"{'='*80}")

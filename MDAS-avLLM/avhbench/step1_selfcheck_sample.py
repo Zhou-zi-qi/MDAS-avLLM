@@ -27,7 +27,8 @@ OUTPUT_JSON = "/home/srt32/activation-steering/avhbench_selfcheck_output_nomain_
 
 START_IDX = 2000
 END_IDX = 2200
-SAMPLE_COUNT = 10  # 20次采样
+SAMPLE_COUNT = 10  # K=10 次采样 (10 responses)
+# (Aligned with Camera-ready manuscript: K=10, T=1.0, p=0.95)
 PRINT_MAX = 10
 
 FIXED_DESCRIBE_PROMPT = (
@@ -101,9 +102,9 @@ def build_conversation(question_dict):
     ]
     return conversation
 
-# ====================== 7. 核心优化：只预处理1次输入，生成20次 ======================
+# ====================== 7. 核心优化：只预处理1次输入，生成 K=10 次采样 (10 responses) ======================
 def get_model_inputs(conversation):
-    # 视频/音频只处理1次，复用20次（彻底解决卡死）
+    # 视频/音频只处理1次，复用于 K=10 次采样 (10 responses)（彻底解决卡死）
     audios, images, videos = process_mm_info(conversation, use_audio_in_video=USE_AUDIO_IN_VIDEO)
     text = processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
     kw = {
@@ -133,7 +134,7 @@ if __name__ == "__main__":
         task = q_dict["task"]
         conv = build_conversation(q_dict)
         
-        # 🔥 关键：1次预处理，复用20次
+        # 🔥 关键：1次预处理，复用于 K=10 次采样 (10 responses)
         model_inputs = get_model_inputs(conv)
         sample_descs = []
         

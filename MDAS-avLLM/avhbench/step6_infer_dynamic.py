@@ -7,6 +7,9 @@ import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from contextlib import redirect_stdout, redirect_stderr
 from tqdm import tqdm
+from avhbench.condition_scoring import cosine_score, question_states
+from avhbench.splits import load_avh_splits
+from steering_fusion import combine_directions, fused_steering
 from qwen_omni_utils import process_mm_info
 
 # ===================== 屏蔽所有冗余输出 =====================
@@ -32,14 +35,13 @@ DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 AVHBENCH_VIDEO_DIR = "/home/srt32/activation-steering/avhbench_data/videos"
 AVHBENCH_QA_JSON = "/home/srt32/activation-steering/avhbench_data/QA.json"
-OUTPUT_JSON = "/home/srt32/activation-steering/rh_qwen_avhbench_result_condition1.json"
+OUTPUT_JSON = "/home/srt32/activation-steering/rh_qwen_avhbench_result_mean_cosine_fusion.json"
 
-CONDITION_VECTOR_PATH = "avh_hallucination_classify_vector.svec"
-OPTIMAL_POINT_PATH = "optimal_condition_point_avh.json"
+CONDITION_VECTOR_PATH = "avh_condition_mean_cosine.svec"
+OPTIMAL_POINT_PATH = "optimal_condition_point_avh_mean_cosine.json"
 VECTOR_AUDIO2VIDEO = "hallucination_reduction_vector_avhbench_videonew2.svec"
 VECTOR_VIDEO2AUDIO = "hallucination_reduction_vector_avhbench_audionew2.svec"
 
-SAMPLE_NUM = 2000
 PRINT_MAX = 10
 USE_AUDIO_IN_VIDEO = True
 
@@ -81,7 +83,7 @@ sv_module.get_model_layer_list = global_get_model_layer_list
 
 # ===================== 3. 加载模型 =====================
 from transformers import Qwen2_5OmniForConditionalGeneration, Qwen2_5OmniProcessor
-from activation_steering import MalleableModel, SteeringVector
+from activation_steering import SteeringVector
 
 model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
     LOCAL_MODEL_PATH,
@@ -145,9 +147,8 @@ print(f"📌 权重过渡区间宽度：{TRANSITION_WIDTH}")
 
 # ===================== 5. 加载测试集 =====================
 def load_avhbench_questions():
-    with open(AVHBENCH_QA_JSON, 'r', encoding='utf-8') as f:
-        qa_data = json.load(f)
-    qa_data = qa_data[:SAMPLE_NUM]
+    # Strict separation between search pool and test evaluation.
+    qa_data, _ = load_avh_splits(AVHBENCH_QA_JSON)
     multimodal_questions = []
     for sample in qa_data:
         video_id = sample["video_id"]
@@ -187,18 +188,8 @@ def calc_hallucination_weights(question_text):
     返回: w_a2v（视频幻觉向量权重）, w_v2a（音频幻觉向量权重）
     阈值处权重为 0.5:0.5，过渡区间内线性平滑
     """
-    system_prompt = {"role": "system", "content": [{"type": "text", "text": "You are a helpful assistant."}]}
-    conversation = [system_prompt, {"role": "user", "content": [{"type": "text", "text": question_text}]}]
-    text = processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
-    inputs = processor(text=text, return_tensors="pt").to(model.device)
-
-    outputs = model(**inputs)
-    hidden_states = outputs.hidden_states
-    target_hidden = hidden_states[best_layer]
-    last_token_hidden = target_hidden[:, -1, :].squeeze()
-
-    direction = torch.tensor(condition_vector.directions[best_layer], dtype=model.dtype, device=model.device)
-    score = torch.cosine_similarity(last_token_hidden, direction, dim=0).item()
+    states = question_states(model, processor, [question_text], [best_layer])
+    score = cosine_score(states[best_layer], condition_vector.directions[best_layer]).item()
 
     half_width = TRANSITION_WIDTH / 2
 
@@ -224,24 +215,13 @@ def ask_qwen(conversation, question_text):
     # 计算连续权重
     w_a2v, w_v2a, raw_score = calc_hallucination_weights(question_text)
 
-    # 屏蔽库输出
-    with redirect_stdout(open(os.devnull, 'w')), redirect_stderr(open(os.devnull, 'w')):
-        malleable_model = MalleableModel(model=model, tokenizer=tokenizer)
-
-        # 同时注入两路向量，分别作用在原配置层数，强度按权重缩放
-        # 1. 视频幻觉向量（A2V）注入到对应层
-        malleable_model.steer(
-            behavior_vector=vec_a2v,
-            behavior_layer_ids=LAYERS_A2V,
-            behavior_vector_strength=STRENGTH_A2V * w_a2v,
-        )
-        # 2. 音频幻觉向量（V2A）注入到对应层
-        malleable_model.steer(
-            behavior_vector=vec_v2a,
-            behavior_layer_ids=LAYERS_V2A,
-            behavior_vector_strength=STRENGTH_V2A * w_v2a,
-        )
-
+    combined_vector = combine_directions(
+        vec_a2v, vec_v2a, LAYERS_A2V, LAYERS_V2A,
+        STRENGTH_A2V * w_a2v, STRENGTH_V2A * w_v2a,
+    )
+    # One call injects the weighted sum at shared layers and each exclusive term.
+    with redirect_stdout(open(os.devnull, 'w')), redirect_stderr(open(os.devnull, 'w')), \
+            fused_steering(model, tokenizer, combined_vector) as malleable_model:
         audios, images, videos = process_mm_info(conversation, use_audio_in_video=USE_AUDIO_IN_VIDEO)
         text = processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
         processor_kwargs = {"text": text, "return_tensors": "pt", "padding": True, "use_audio_in_video": USE_AUDIO_IN_VIDEO}

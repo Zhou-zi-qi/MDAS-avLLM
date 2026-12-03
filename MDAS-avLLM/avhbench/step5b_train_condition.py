@@ -3,6 +3,9 @@ import gc
 import json
 import torch
 import warnings
+import sys
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from avhbench.condition_scoring import cosine_score, mean_direction, question_states
 warnings.filterwarnings("ignore")
 
 # ===================== 1. 环境配置 =====================
@@ -18,35 +21,9 @@ gc.collect()
 # 路径配置
 LOCAL_MODEL_PATH = "/home/srt32/activation-steering/Qwen2.5-Omni-3B"
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-CONDITION_DATA_PATH = "/home/srt32/activation-steering/avh_condition_data.json"
-VECTOR_SAVE_PATH = "avh_hallucination_classify_vector"
-OPTIMAL_POINT_PATH = "optimal_condition_point_avh.json"
-
-# ===================== 2. LeashLayer 兼容补丁（沿用你稳定版本） =====================
-from activation_steering.malleable_model import LeashLayer
-original_leash_init = LeashLayer.__init__
-def patched_leash_init(self, layer, *args, **kwargs):
-    original_leash_init(self, layer, *args, **kwargs)
-    if hasattr(layer, 'attention_type'):
-        self.attention_type = layer.attention_type
-    if hasattr(layer, 'layer_idx'):
-        self.layer_idx = layer.layer_idx
-LeashLayer.__init__ = patched_leash_init
-
-# ===================== 3. 模型层获取函数 =====================
-from activation_steering import malleable_model as mm_module
-from activation_steering import steering_vector as sv_module
-def global_get_model_layer_list(model):
-    if "Qwen2_5OmniForConditionalGeneration" in str(type(model)):
-        return model.thinker.model.layers
-    elif hasattr(model, "model") and hasattr(model.model, "layers"):
-        return model.model.layers
-    elif hasattr(model, "transformer") and hasattr(model.transformer, "h"):
-        return model.transformer.h
-    else:
-        raise ValueError(f"Unsupported model type: {type(model)}")
-mm_module.get_model_layer_list = global_get_model_layer_list
-sv_module.get_model_layer_list = global_get_model_layer_list
+CONDITION_DATA_PATH = "/home/srt32/activation-steering/avh_condition_data_dev_2000_2200.json"
+VECTOR_SAVE_PATH = "avh_condition_mean_cosine"
+OPTIMAL_POINT_PATH = "optimal_condition_point_avh_mean_cosine.json"
 
 # ===================== 4. 加载Qwen2.5-Omni模型 + 8bit兼容 =====================
 from transformers import (
@@ -54,7 +31,7 @@ from transformers import (
     Qwen2_5OmniProcessor, 
     BitsAndBytesConfig
 )
-from activation_steering import MalleableModel, SteeringVector, SteeringDataset
+from activation_steering import SteeringVector
 
 # 量化配置
 bnb_config = BitsAndBytesConfig(
@@ -82,24 +59,6 @@ def no_op_to(self, *args, **kwargs):
 model.to = no_op_to.__get__(model)
 model.thinker.to = no_op_to.__get__(model.thinker)
 model.thinker.model.to = no_op_to.__get__(model.thinker.model)
-
-# 自定义前向传播
-def qwen_text_forward_wrapper(input_ids, attention_mask=None, **kwargs):
-    kwargs.pop('output_hidden_states', None)
-    with torch.autocast(device_type='cuda', dtype=torch.float16):
-        outputs = model.thinker.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            return_dict=True,
-            output_hidden_states=True,
-            **kwargs
-        )
-    lm_head_weight = model.thinker.lm_head.weight.to(torch.float16)
-    logits = outputs.last_hidden_state @ lm_head_weight.t()
-    setattr(outputs, 'logits', logits)
-    setattr(outputs, 'hidden_states', outputs.hidden_states)
-    return outputs
-model.forward = qwen_text_forward_wrapper
 
 # ===================== 🔥 Qwen2.5专属配置字段补齐（解决核心报错） =====================
 model.layers = model.thinker.model.layers
@@ -139,41 +98,70 @@ for pair in condition_data["train"]:
 
 print(f"样本统计：音频驱动{len(audio_samples)}条 | 视频驱动{len(video_samples)}条")
 
-dataset = SteeringDataset(
-    tokenizer=tokenizer,
-    examples=list(zip(audio_samples, video_samples)),
-    disable_suffixes=True
+if not audio_samples or not video_samples:
+    raise ValueError("Condition calibration requires nonempty audio- and visual-driven samples")
+
+# Keep the existing candidate blocks and batch size.
+layers = list(range(8, 18))
+if max(layers) >= layer_num:
+    raise ValueError("Condition calibration blocks exceed the model's decoder depth")
+
+
+def collect_question_states(questions):
+    collected = {layer: [] for layer in layers}
+    for start in range(0, len(questions), 2):
+        states = question_states(model, processor, questions[start:start + 2], layers)
+        for layer in layers:
+            collected[layer].append(states[layer].cpu())
+    return {layer: torch.cat(batches, dim=0) for layer, batches in collected.items()}
+
+
+audio_states = collect_question_states(audio_samples)
+directions = {
+    layer: mean_direction(audio_states[layer]).numpy() for layer in layers
+}
+vec = SteeringVector(
+    model_type=model.config.model_type, directions=directions, explained_variances={}
 )
 
-# 向量训练参数适配Qwen2.5
-vec = SteeringVector.train(
-    model=model,
-    tokenizer=tokenizer,
-    steering_dataset=dataset,
-    method="pca_pairwise",
-    accumulate_last_x_tokens=1,
-    batch_size=2
-)
+# ===================== 7. 校准余弦阈值（仅验证集） =====================
+print("\n===== 搜索最优层、阈值、方向参数 =====")
+video_states = collect_question_states(video_samples[:150])
+best_score = -1.0
+# Signed cosine is in [-1, 1]. Preserve the original grid step of 0.001.
+thresholds = torch.arange(-1000, 1001, dtype=torch.float32) / 1000
+for layer in layers:
+    audio_scores = cosine_score(audio_states[layer][:150], directions[layer])
+    video_scores = cosine_score(video_states[layer], directions[layer])
+    if not torch.isfinite(audio_scores).all() or not torch.isfinite(video_scores).all():
+        raise ValueError(f"Non-finite cosine score at block {layer}")
+    for direction in ("larger", "smaller"):
+        if direction == "larger":
+            positive = audio_scores[:, None] > thresholds
+            negative = video_scores[:, None] > thresholds
+        else:
+            positive = audio_scores[:, None] < thresholds
+            negative = video_scores[:, None] < thresholds
+        tp, fp = positive.sum(dim=0), negative.sum(dim=0)
+        fn = audio_scores.numel() - tp
+        f1 = 2 * tp / (2 * tp + fp + fn)
+        idx = f1.argmax().item()
+        if f1[idx].item() > best_score:
+            best_layer = layer
+            best_threshold = round(thresholds[idx].item(), 3)
+            best_direction = direction
+            best_score = f1[idx].item()
+
 vec.save(VECTOR_SAVE_PATH)
 print(f"✅ 条件向量保存成功：{VECTOR_SAVE_PATH}.svec")
-
-# ===================== 7. 完整搜索最优判断参数 =====================
-print("\n===== 搜索最优层、阈值、方向参数 =====")
-malleable_model = MalleableModel(model=model, tokenizer=tokenizer)
-
-best_layer, best_threshold, best_direction, best_score = malleable_model.find_best_condition_point(
-    positive_strings=audio_samples[:150],
-    negative_strings=video_samples[:150],
-    condition_vector=vec,
-    layer_range=(8, 18),
-    threshold_range=(0.0, 0.10),
-    threshold_step=0.001,
-    save_analysis=True,
-    file_path=OPTIMAL_POINT_PATH
-)
-
-# 解析单层参数
-best_layer = best_layer[0] if isinstance(best_layer, list) else best_layer
+with open(OPTIMAL_POINT_PATH, "w", encoding="utf-8") as f:
+    json.dump({
+        "best_layers": [best_layer],
+        "best_threshold": best_threshold,
+        "best_direction": best_direction,
+        "best_f1_score": best_score,
+        "score": "cosine_last_prompt_token_block_output",
+    }, f, indent=2)
 
 # ===================== 8. 结果输出 =====================
 print("\n🎉 Qwen2.5模型训练&寻参全部完成")

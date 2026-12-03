@@ -1,14 +1,15 @@
 import json
 import os
+import sys
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from avhbench.splits import load_avh_splits
 from typing import List, Dict
 
 # ===================== 配置项（可直接修改） =====================
 # 原始数据集路径
 AVHBENCH_QA_JSON = "/home/srt32/activation-steering/avhbench_data/QA.json"
 # 输出的条件向量训练集路径
-OUTPUT_CONDITION_JSON = "/home/srt32/activation-steering/avh_condition_data.json"
-# 跳过前2000条测试集，仅使用后续数据作为训练集
-SKIP_SAMPLES = 2000
+OUTPUT_CONDITION_JSON = "/home/srt32/activation-steering/avh_condition_data_dev_2000_2200.json"
 
 # ===================== 核心功能函数 =====================
 def load_and_filter_questions(file_path: str) -> tuple[List[str], List[str]]:
@@ -21,14 +22,13 @@ def load_and_filter_questions(file_path: str) -> tuple[List[str], List[str]]:
         raise FileNotFoundError(f"数据集文件不存在：{file_path}")
 
     # 加载数据
-    with open(file_path, 'r', encoding='utf-8') as f:
-        qa_data: List[Dict] = json.load(f)
+    _, qa_data = load_avh_splits(file_path)
 
     audio_driven = []  # Audio-driven Video Hallucination
     video_driven = []  # Video-driven Audio Hallucination
 
     # 跳过测试集，遍历训练集
-    for item in qa_data[SKIP_SAMPLES:]:
+    for item in qa_data:
         # 安全校验：防止字段缺失报错
         if "task" not in item or "text" not in item:
             continue
